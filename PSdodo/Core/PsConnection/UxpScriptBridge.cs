@@ -72,16 +72,29 @@ public sealed class UxpScriptBridge
         }
     }
 
+    internal static (string File, string? Parameters) ResolveWindowsDispatchTarget(
+        string scriptPath,
+        string? runningPhotoshopExecutablePath)
+    {
+        if (!string.IsNullOrWhiteSpace(runningPhotoshopExecutablePath) && File.Exists(runningPhotoshopExecutablePath))
+            return (runningPhotoshopExecutablePath, $"\"{scriptPath}\"");
+        return (scriptPath, null);
+    }
+
     private static bool DispatchWithoutActivation(string path)
     {
         const uint noAsync = 0x00000100;
         const uint noErrorDialog = 0x00000400;
         const int showNoActivate = 4;
+        var (targetFile, targetParameters) = ResolveWindowsDispatchTarget(
+            path,
+            RunningPhotoshopConnection.TryGetRunningExecutablePath());
         var request = new ShellExecuteInfo
         {
             Size = (uint)Marshal.SizeOf<ShellExecuteInfo>(),
             Mask = noAsync | noErrorDialog,
-            File = path,
+            File = targetFile,
+            Parameters = targetParameters,
             Show = showNoActivate
         };
         if (!ShellExecuteEx(ref request))

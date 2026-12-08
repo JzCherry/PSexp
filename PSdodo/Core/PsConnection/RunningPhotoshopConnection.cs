@@ -9,7 +9,8 @@ namespace PsExporter.Core.PsConnection;
 internal static class RunningPhotoshopConnection
 {
     private sealed record Registration(string ProgId, Guid ClassId, string ServerPath);
-    private static readonly Lazy<Registration[]> Registrations = new(ReadRegistrations);
+    private static readonly object RegistrationLock = new();
+    private static Registration[]? _registrations;
     // Photoshop's _Application automation interface (also registered by the installed Photoshop type library).
     private static readonly Guid ApplicationInterfaceId = new("5DE90358-4D0B-4FA1-BA3E-C91BBA863F32");
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> ProcessPathCache = new();
@@ -45,8 +46,13 @@ internal static class RunningPhotoshopConnection
 
         // Diagnose integrity isolation before ROT lookup instead of waiting for a COM activation timeout.
         WindowsProcessPermissions.EnsureCompatible(runningIds);
-        var registrations = Registrations.Value;
+        var registrations = GetRegistrations();
         var matching = registrations.Where(item => runningPaths.Contains(item.ServerPath)).ToArray();
+        if (matching.Length == 0 && runningPaths.Count > 0)
+        {
+            registrations = GetRegistrations(refresh: true);
+            matching = registrations.Where(item => runningPaths.Contains(item.ServerPath)).ToArray();
+        }
         // Never attach to a different installed version when the running EXE has a matching registration.
         var candidates = (matching.Length > 0 ? matching : registrations)
             .OrderByDescending(item => item.ProgId == "Photoshop.Application");
@@ -169,14 +175,78 @@ internal static class RunningPhotoshopConnection
             try { Marshal.ReleaseComObject(value); } catch (InvalidComObjectException) { }
     }
 
+    internal static string? TryGetRunningExecutablePath()
+    {
+        var processes = System.Diagnostics.Process.GetProcessesByName("Photoshop");
+        if (processes.Length == 0) return null;
+        try
+        {
+            var sessionId = CurrentSessionId;
+            string? fallback = null;
+            foreach (var process in processes)
+            {
+                try
+                {
+                    if (process.SessionId != sessionId) continue;
+                    if (!ProcessPathCache.TryGetValue(process.Id, out var path))
+                    {
+                        path = process.MainModule?.FileName ?? "";
+                        if (!string.IsNullOrEmpty(path)) ProcessPathCache[process.Id] = path;
+                    }
+                    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
+                    if (process.MainWindowHandle != IntPtr.Zero)
+                        return path;
+                    fallback ??= path;
+                }
+                catch { /* Access restrictions must not block process inspection. */ }
+            }
+            return fallback;
+        }
+        finally
+        {
+            foreach (var process in processes) process.Dispose();
+        }
+    }
+
+    internal static bool IsPhotoshopApplicationProgId(string name)
+    {
+        if (string.Equals(name, "Photoshop.Application", StringComparison.OrdinalIgnoreCase))
+            return true;
+        const string prefix = "Photoshop.Application.";
+        if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var parts = name[prefix.Length..].Split('.');
+        if (parts.Length == 0 || parts.Any(part => part.Length == 0))
+            return false;
+        var firstIsValid = parts[0].All(char.IsDigit)
+            || string.Equals(parts[0], "BETA", StringComparison.OrdinalIgnoreCase);
+        if (!firstIsValid)
+            return false;
+        for (var i = 1; i < parts.Length; i++)
+        {
+            if (!parts[i].All(char.IsDigit))
+                return false;
+        }
+        return true;
+    }
+
+    private static Registration[] GetRegistrations(bool refresh = false)
+    {
+        lock (RegistrationLock)
+        {
+            if (refresh || _registrations is null)
+                _registrations = ReadRegistrations();
+            return _registrations;
+        }
+    }
+
     private static Registration[] ReadRegistrations()
     {
         var items = new List<Registration>();
         var names = new List<string> { "Photoshop.Application" };
         try
         {
-            names.AddRange(Registry.ClassesRoot.GetSubKeyNames().Where(name => name.StartsWith("Photoshop.Application.", StringComparison.OrdinalIgnoreCase)
-                && name["Photoshop.Application.".Length..].Split('.').All(part => part.Length > 0 && part.All(char.IsDigit))));
+            names.AddRange(Registry.ClassesRoot.GetSubKeyNames().Where(IsPhotoshopApplicationProgId));
         }
         catch { /* The generic registration is still checked when enumeration is restricted. */ }
         foreach (var name in names.Distinct(StringComparer.OrdinalIgnoreCase))
