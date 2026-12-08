@@ -92,31 +92,99 @@ const names = fs.readFileSync(path.join(root, 'export_names.psjs'), 'utf8');
         .replaceAll('{{DOCUMENT_ID}}', '42')
         .replace('{{DOCUMENT_PATH}}', 'C:/source/output.psd')
         .replace('{{RESULT_FOLDER_URL}}', 'file:/task');
-    for (const scenario of ['original', 'path changed', 'missing document', 'save failed']) {
+    for (const scenario of [
+        'original',
+        'already saved',
+        'case and slash normalized',
+        'retry transient save',
+        'user cancel no retry',
+        'delayed close',
+        'empty path',
+        'path changed',
+        'missing document',
+        'save failed',
+        'stuck open'
+    ]) {
         const reports = [];
         const other = { id: 90, path: 'C:/source/output.psd', close() { throw new Error('Wrong document'); } };
         let closed = false;
+        let closeOption = null;
+        let saveCalls = 0;
+        let sawInitialReceiptBeforeSave = false;
         const target = {
-            id: 42, path: scenario === 'path changed' ? 'C:/source/renamed.psd' : other.path,
-            async close(option) {
-                assert.equal(option, 'saveChanges');
+            id: 42,
+            saved: scenario === 'already saved',
+            path: scenario === 'path changed'
+                ? 'C:/source/renamed.psd'
+                : scenario === 'empty path'
+                    ? ''
+                    : scenario === 'case and slash normalized'
+                        ? 'c:\\SOURCE\\Output.PSD'
+                        : other.path,
+            async save() {
+                saveCalls++;
+                sawInitialReceiptBeforeSave = reports.length > 0 && reports[0].done === false;
                 if (scenario === 'save failed') throw new Error('Save failed');
+                if (scenario === 'user cancel no retry') throw new Error('User cancelled the operation');
+                if (scenario === 'retry transient save' && saveCalls === 1) throw new Error('SMB temporary lock');
+                target.saved = true;
+            },
+            async close(option) {
+                closeOption = option;
                 closed = true;
-                ps.app.documents = [other];
+                if (scenario === 'delayed close') {
+                    setTimeout(() => { ps.app.documents = [other]; }, 25);
+                    return;
+                }
+                if (scenario !== 'stuck open') {
+                    ps.app.documents = [other];
+                }
             }
         };
         const ps = {
             app: { documents: scenario === 'missing document' ? [other] : [other, target], activeDocument: other },
             core: { async executeAsModal(fn) { await fn(); } },
-            constants: { SaveOptions: { SAVECHANGES: 'saveChanges' } }
+            constants: { SaveOptions: { SAVECHANGES: 'saveChanges', DONOTSAVECHANGES: 'doNotSaveChanges' } }
         };
         const uxp = { storage: { localFileSystem: { async getEntryWithUrl() {
             return { async createFile() { return { async write(json) { reports.push(JSON.parse(json)); } }; } };
         } } } };
-        await new vm.Script('(async()=>{' + closeScript + '})()').runInNewContext({ require(name) { return name === 'photoshop' ? ps : uxp; } });
+        const fastTimeout = (fn) => setTimeout(fn, 1);
+        await new vm.Script('(async()=>{' + closeScript + '})()').runInNewContext({
+            require(name) { return name === 'photoshop' ? ps : uxp; },
+            setTimeout: fastTimeout
+        });
+        const expectedSuccess = ['original', 'already saved', 'case and slash normalized', 'retry transient save', 'delayed close'].includes(scenario);
+        assert.equal(reports[0].done, false, scenario + ': must write initial in-progress receipt immediately');
         assert.equal(reports.at(-1).done, true);
-        assert.equal(reports.at(-1).success, scenario === 'original');
-        assert.equal(closed, scenario === 'original');
+        assert.equal(reports.at(-1).success, expectedSuccess, scenario + ': unexpected success=' + reports.at(-1).success + ' error=' + reports.at(-1).error);
+        if (scenario === 'original') {
+            assert.equal(sawInitialReceiptBeforeSave, true);
+            assert.equal(saveCalls, 1);
+            assert.equal(closeOption, 'doNotSaveChanges');
+        }
+        if (scenario === 'already saved') {
+            assert.equal(saveCalls, 0);
+            assert.equal(closeOption, 'doNotSaveChanges');
+        }
+        if (scenario === 'retry transient save') {
+            assert.equal(saveCalls, 2);
+            assert.equal(closeOption, 'doNotSaveChanges');
+        }
+        if (scenario === 'user cancel no retry') {
+            assert.equal(saveCalls, 1);
+            assert.equal(closed, false);
+        }
+        if (scenario === 'save failed') {
+            assert.equal(saveCalls, 3);
+            assert.equal(closed, false);
+        }
+        if (scenario === 'empty path') {
+            assert.match(reports.at(-1).error, /路径不可用/);
+        }
+        if (scenario === 'stuck open') {
+            assert.match(reports.at(-1).error, /未确认关闭文档/);
+        }
         console.log('PASS save_and_close: ' + scenario); count++;
     }
     console.log(count + ' UXP completion behavior tests passed.');

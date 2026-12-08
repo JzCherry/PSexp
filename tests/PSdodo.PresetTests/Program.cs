@@ -234,7 +234,7 @@ internal sealed class ExternalExportFixture(string path) : IPhotoshopService, IE
             ReturnValue = System.Text.Json.JsonSerializer.Serialize(new { sourceDocument = new { id = 42, path } })
         });
     }
-    public Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath)
+    public Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath, CancellationToken ct = default)
     {
         if (documentId != 42 || documentPath != path) throw new InvalidOperationException("Unexpected document");
         CloseCalls++;
@@ -269,5 +269,5 @@ public sealed class RejectExporter : IExportService
     public Task<PsBridgeResult> ExportSelectedArtboardsAsync(ExportSettings s, ExportProgressHandler? p = null, CancellationToken ct = default) => Reject();
     public Task<PsBridgeResult> ExportLayersAsync(ExportSettings s, ExportProgressHandler? p = null, CancellationToken ct = default) => Reject();
     public Task<PsBridgeResult> ExportSlicesAsync(ExportSettings s, ExportProgressHandler? p = null, CancellationToken ct = default) => Reject();
-    public Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath) => Reject();
+    public Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath, CancellationToken ct = default) => Reject();
 }

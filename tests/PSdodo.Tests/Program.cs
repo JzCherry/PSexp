@@ -1350,6 +1350,77 @@ try
         Equal("0 个", ExportNoticeWindow.ProgressReadout(0, 0));
         Equal("导出未完成", ExportNoticeWindow.EndedTitle(false));
         Equal("已停止", ExportNoticeWindow.EndedTitle(true));
+        Equal("已导出 1 个，正在保存关闭", ExportNoticeWindow.SavingAndClosingTitle(1));
+        Equal("已导出 1 个 · 已保存关闭", ExportNoticeWindow.SavedAndClosedTitle(1));
+        Equal("已导出 2 个 · 保存关闭未完成", ExportNoticeWindow.SaveAndCloseIncompleteTitle(2, false));
+        Equal("已导出 2 个 · 已停止保存关闭", ExportNoticeWindow.SaveAndCloseIncompleteTitle(2, true));
+    });
+
+    Run("WindowsComBridge retries transient COM busy errors and respects cancellation", () =>
+    {
+        var waited = new List<int>();
+        var attempts = 0;
+        var value = WindowsComBridge.InvokeWithBusyRetry(() =>
+        {
+            attempts++;
+            if (attempts == 1)
+                throw new COMException("Busy", WindowsComBridge.RpcEServerCallRetryLater);
+            if (attempts == 2)
+                throw new System.Reflection.TargetInvocationException(
+                    new COMException("Rejected", WindowsComBridge.RpcECallRejected));
+            return "ok";
+        }, retryDelaysMs: [10, 20, 30], wait: waited.Add);
+        Equal("ok", value);
+        Equal(3, attempts);
+        Equal(2, waited.Count);
+        Equal(10, waited[0]);
+        Equal(20, waited[1]);
+
+        var fatalAttempts = 0;
+        var fatalCaught = false;
+        try
+        {
+            WindowsComBridge.InvokeWithBusyRetry<int>(() =>
+            {
+                fatalAttempts++;
+                throw new COMException("Fatal", unchecked((int)0x80004005));
+            }, retryDelaysMs: [10, 20], wait: _ => { });
+        }
+        catch (COMException)
+        {
+            fatalCaught = true;
+        }
+        True(fatalCaught);
+        Equal(1, fatalAttempts);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var cancelled = false;
+        try
+        {
+            WindowsComBridge.InvokeWithBusyRetry(() => 1, ct: cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
+        }
+        True(cancelled);
+    });
+
+    Run("Save-and-close detects network paths and builds guarded COM script", () =>
+    {
+        True(ExportService.IsNetworkPath(@"\\192.168.1.199\share\demo.psd"));
+        True(ExportService.IsNetworkPath("//fileserver/share/demo.psd"));
+        True(!ExportService.IsNetworkPath(@"C:\Users\demo\demo.psd"));
+        True(!ExportService.IsNetworkPath(""));
+
+        var script = ExportService.BuildComSaveAndCloseScript(42, @"C:\Users\demo\demo.psd");
+        True(script.Contains("DialogModes.NO", StringComparison.Ordinal));
+        True(script.Contains("target.saved === true", StringComparison.Ordinal));
+        True(script.Contains("SaveOptions.DONOTSAVECHANGES", StringComparison.Ordinal));
+        True(script.Contains("target.save()", StringComparison.Ordinal));
+        True(script.Contains("catch (err)", StringComparison.Ordinal));
+        True(script.Contains("finally", StringComparison.Ordinal));
     });
 }
 finally

@@ -36,6 +36,13 @@ public partial class ExportNoticeWindow : Window
 
     public static string EndedTitle(bool cancelled) => cancelled ? "已停止" : "导出未完成";
 
+    public static string SavingAndClosingTitle(int count) => $"已导出 {count} 个，正在保存关闭";
+
+    public static string SavedAndClosedTitle(int count) => $"已导出 {count} 个 · 已保存关闭";
+
+    public static string SaveAndCloseIncompleteTitle(int count, bool cancelled)
+        => cancelled ? $"已导出 {count} 个 · 已停止保存关闭" : $"已导出 {count} 个 · 保存关闭未完成";
+
     internal void ShowProgress(Screen screen, string outputDirectory, int? expectedFileCount, int exportedCount, bool opensParent)
     {
         ShowsProgress = true;
@@ -59,13 +66,30 @@ public partial class ExportNoticeWindow : Window
         if (ShowsProgress) ApplyCount(exportedCount);
     }
 
-    internal void ShowSuccess(Screen screen, TimeSpan duration, int count, string outputDirectory, bool opensParent,
+    internal void ShowSavingAndClosing(Screen screen, int count, string outputDirectory, bool opensParent,
         Func<bool> openDirectory)
+    {
+        ShowsProgress = true;
+        _openDirectory = openDirectory;
+        _dismissTimer.Stop();
+        Choose(Mark.Dots, Right.Open, bar: true, clickable: true);
+        NoticeProgress.IsIndeterminate = true;
+        NoticeTitle.Text = SavingAndClosingTitle(count);
+        SetOpenAffordance(opensParent);
+        NoticePath.Text = outputDirectory;
+        ToolTip.SetTip(OpenNoticeDirectory, outputDirectory);
+        AutomationProperties.SetHelpText(OpenNoticeDirectory, outputDirectory);
+        AutomationProperties.SetName(OpenNoticeDirectory, $"{NoticeTitle.Text}，{NoticeAction.Text}");
+        PlaceAndShow(screen);
+    }
+
+    internal void ShowSuccess(Screen screen, TimeSpan duration, int count, string outputDirectory, bool opensParent,
+        Func<bool> openDirectory, string? titleOverride = null)
     {
         ShowsProgress = false;
         _openDirectory = openDirectory;
         Choose(Mark.Check, Right.Open, bar: false, clickable: true);
-        NoticeTitle.Text = $"已导出 {count} 个文件";
+        NoticeTitle.Text = string.IsNullOrWhiteSpace(titleOverride) ? $"已导出 {count} 个文件" : titleOverride;
         SetOpenAffordance(opensParent);
         NoticePath.Text = outputDirectory;
         ToolTip.SetTip(OpenNoticeDirectory, outputDirectory);

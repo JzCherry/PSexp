@@ -274,6 +274,7 @@ public partial class MainWindow : Window
             _animationViewModel.DocumentChangeAvailable -= OnPhotoshopDocumentChanged;
             _animationViewModel.SettingsNavigationRequested -= OnSettingsNavigationRequested;
             _animationViewModel.ExportStarted -= OnExportStarted;
+            _animationViewModel.ExportSavingAndClosing -= OnExportSavingAndClosing;
             _animationViewModel.ExportCompleted -= OnExportCompleted;
             _animationViewModel.ExportEndedWithoutResult -= OnExportEndedWithoutResult;
         }
@@ -286,6 +287,7 @@ public partial class MainWindow : Window
             _animationViewModel.DocumentChangeAvailable += OnPhotoshopDocumentChanged;
             _animationViewModel.SettingsNavigationRequested += OnSettingsNavigationRequested;
             _animationViewModel.ExportStarted += OnExportStarted;
+            _animationViewModel.ExportSavingAndClosing += OnExportSavingAndClosing;
             _animationViewModel.ExportCompleted += OnExportCompleted;
             _animationViewModel.ExportEndedWithoutResult += OnExportEndedWithoutResult;
         }
@@ -487,6 +489,7 @@ public partial class MainWindow : Window
             _animationViewModel.DocumentChangeAvailable -= OnPhotoshopDocumentChanged;
             _animationViewModel.SettingsNavigationRequested -= OnSettingsNavigationRequested;
             _animationViewModel.ExportStarted -= OnExportStarted;
+            _animationViewModel.ExportSavingAndClosing -= OnExportSavingAndClosing;
             _animationViewModel.ExportCompleted -= OnExportCompleted;
             _animationViewModel.ExportEndedWithoutResult -= OnExportEndedWithoutResult;
             _ = _animationViewModel.StopDocumentEventsAsync();

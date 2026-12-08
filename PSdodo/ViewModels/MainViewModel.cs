@@ -309,7 +309,6 @@ public partial class MainViewModel : ViewModelBase
 
     public bool CanCancel =>
         IsExporting &&
-        !_isSavingExportDocument &&
         !IsCancelling;
 
     public bool CanChangeMode => !IsBusy;
@@ -984,8 +983,10 @@ public partial class MainViewModel : ViewModelBase
     {
         if (!CanCancel) return;
         IsCancelling = true;
-        ExportStatusText = "正在停止等待...";
-        AppendLog("Warn", $"正在停止等待：{ExportTaskName}；Photoshop 可能仍会继续处理");
+        ExportStatusText = _isSavingExportDocument ? "正在停止等待保存并关闭..." : "正在停止等待...";
+        AppendLog("Warn", _isSavingExportDocument
+            ? "正在停止等待原文档保存并关闭；Photoshop 可能仍会继续保存"
+            : $"正在停止等待：{ExportTaskName}；Photoshop 可能仍会继续处理");
         _exportCts?.Cancel();
         RefreshCanExecute();
     }
@@ -1062,17 +1063,31 @@ public partial class MainViewModel : ViewModelBase
                 ExportStatusText = $"{title} 完成 · 共 {ExportedCount} 个文件"
                     + (string.IsNullOrWhiteSpace(exportWarning) ? "" : "；" + exportWarning);
                 AppendLog("Info", $"✔ {title} 完成");
-                if (!noticeResolved && ShowExportNotice && CanOpenExportFolder && ExportedCount > 0 && !cancellationToken.IsCancellationRequested)
+                var shouldSaveAndClose = saveAndCloseProcessId is { } processId
+                    && result.ExportedCount > 0
+                    && !cancellationToken.IsCancellationRequested;
+                var canShowNotice = ShowExportNotice && CanOpenExportFolder && ExportedCount > 0 && !cancellationToken.IsCancellationRequested;
+                if (shouldSaveAndClose)
                 {
-                    noticeResolved = true;
-                    ExportCompleted?.Invoke(_lastSuccessfulExportDirectory, ExportedCount);
+                    if (canShowNotice)
+                        ExportSavingAndClosing?.Invoke(_lastSuccessfulExportDirectory, ExportedCount);
+                    var saveOutcome = await SaveAndCloseExportedDocumentAsync(result.ReturnValue, saveAndCloseProcessId!.Value, cancellationToken);
+                    if (ShowExportNotice && CanOpenExportFolder && ExportedCount > 0)
+                    {
+                        noticeResolved = true;
+                        var finalTitle = saveOutcome switch
+                        {
+                            SaveAndCloseOutcome.Succeeded => Views.ExportNoticeWindow.SavedAndClosedTitle(ExportedCount),
+                            SaveAndCloseOutcome.Cancelled => Views.ExportNoticeWindow.SaveAndCloseIncompleteTitle(ExportedCount, cancelled: true),
+                            _ => Views.ExportNoticeWindow.SaveAndCloseIncompleteTitle(ExportedCount, cancelled: false)
+                        };
+                        ExportCompleted?.Invoke(_lastSuccessfulExportDirectory, ExportedCount, finalTitle);
+                    }
                 }
-                if (saveAndCloseProcessId is { } processId && result.ExportedCount > 0 && !cancellationToken.IsCancellationRequested)
-                    await SaveAndCloseExportedDocumentAsync(result.ReturnValue, processId);
-                if (!noticeResolved && ShowExportNotice && CanOpenExportFolder && ExportedCount > 0 && !cancellationToken.IsCancellationRequested)
+                else if (canShowNotice)
                 {
                     noticeResolved = true;
-                    ExportCompleted?.Invoke(_lastSuccessfulExportDirectory, ExportedCount);
+                    ExportCompleted?.Invoke(_lastSuccessfulExportDirectory, ExportedCount, null);
                 }
             }
             else

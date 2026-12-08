@@ -2,35 +2,89 @@ const { app, core, constants } = require("photoshop");
 const fs = require("uxp").storage.localFileSystem;
 const folder = await fs.getEntryWithUrl("{{RESULT_FOLDER_URL}}");
 const receipt = await folder.createFile("result.json", { overwrite: true });
-const state = { done: false, success: false, error: "" };
-async function writeReceipt() {
+const expectedPath = "{{DOCUMENT_PATH}}";
+const state = { done: false, success: false, stage: "准备保存并关闭原文档", path: expectedPath, error: "" };
+function normalizePath(value) {
+    return String(value || "").trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+async function sleep(ms) {
+    if (typeof setTimeout === "function") {
+        await new Promise(resolve => setTimeout(resolve, ms));
+    }
+}
+function isUserCancel(error) {
+    const text = String(error || "").toLowerCase();
+    return text.includes("cancel") || text.includes("取消") || text.includes("8007");
+}
+async function writeReceipt(ignoreFailure) {
     const text = JSON.stringify(state);
     for (let attempt = 0; attempt < 5; attempt++) {
         try {
             await receipt.write(text);
             return;
         } catch (error) {
-            if (attempt === 4) throw error;
-            if (typeof setTimeout === "function") {
-                await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+            if (attempt === 4) {
+                if (ignoreFailure) return;
+                throw error;
             }
+            await sleep(40 * (attempt + 1));
         }
     }
 }
+await writeReceipt(true);
 try {
     await core.executeAsModal(async () => {
-        const doc = Array.from(app.documents).find(item => item.id === {{DOCUMENT_ID}});
+        const findDoc = () => Array.from(app.documents).find(item => item.id === {{DOCUMENT_ID}});
+        const doc = findDoc();
         if (!doc) throw new Error("原导出文档已不在 Photoshop 中");
-        if (String(doc.path || "") !== "{{DOCUMENT_PATH}}")
-            throw new Error("原导出文档的保存路径已变化");
-        await doc.close(constants.SaveOptions.SAVECHANGES);
-        if (Array.from(app.documents).some(item => item.id === {{DOCUMENT_ID}}))
+        const actualPath = String(doc.path || "");
+        if (!actualPath)
+            throw new Error("原导出文档的保存路径不可用（可能正在后台保存或上次保存未完成）");
+        if (normalizePath(actualPath) !== normalizePath(expectedPath))
+            throw new Error("原导出文档的保存路径已变化（当前：" + actualPath + "）");
+        const closeNoSave = constants.SaveOptions && constants.SaveOptions.DONOTSAVECHANGES
+            ? constants.SaveOptions.DONOTSAVECHANGES
+            : constants.SaveOptions.SAVECHANGES;
+        if (doc.saved === true) {
+            state.stage = "原文档无未保存修改，直接关闭";
+            await writeReceipt(true);
+            await doc.close(closeNoSave);
+        } else if (typeof doc.save === "function") {
+            state.stage = "保存原文档";
+            await writeReceipt(true);
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    await doc.save();
+                    break;
+                } catch (saveError) {
+                    if (attempt === 2 || isUserCancel(saveError) || !findDoc())
+                        throw saveError;
+                    state.stage = "保存重试(" + (attempt + 1) + "/2)";
+                    await writeReceipt(true);
+                    await sleep(500 * (attempt + 1));
+                }
+            }
+            state.stage = "关闭原文档";
+            await writeReceipt(true);
+            await doc.close(doc.saved === true ? closeNoSave : constants.SaveOptions.SAVECHANGES);
+        } else {
+            state.stage = "保存并关闭原文档";
+            await writeReceipt(true);
+            await doc.close(constants.SaveOptions.SAVECHANGES);
+        }
+        if (findDoc() && typeof setTimeout === "function") {
+            for (let wait = 0; wait < 30 && findDoc(); wait++) {
+                await sleep(100);
+            }
+        }
+        if (findDoc())
             throw new Error("Photoshop 未确认关闭文档");
     }, { commandName: "Save and Close Exported Document" });
+    state.stage = "已完成";
     state.success = true;
 } catch (error) {
     state.error = String(error);
 } finally {
     state.done = true;
-    await writeReceipt();
+    await writeReceipt(false);
 }

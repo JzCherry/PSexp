@@ -188,36 +188,34 @@ public sealed class ExportService : IExportService
     public Task<PsBridgeResult> ExportSlicesAsync(ExportSettings s, ExportProgressHandler? onProgress = null, CancellationToken ct = default)
         => ExportLayerBatchAsync(CloneWithExportPath(s, ResolveSliceExportPath(s)), sliceMode: true, onProgress, ct);
 
-    public async Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath)
+    public async Task<PsBridgeResult> SaveAndCloseDocumentAsync(int documentId, string documentPath, CancellationToken ct = default)
     {
-        if (_comBridge is { IsAvailable: true })
+        ct.ThrowIfCancellationRequested();
+        var isNetworkPath = IsNetworkPath(documentPath);
+        if (_comBridge is { IsAvailable: true } && !isNetworkPath)
         {
-            var escapedPath = ScriptParameterInjector.EscapeJsString(documentPath);
-            var idStr = documentId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var comScript =
-                "__psx_result = (function() {\n" +
-                "    var target = null;\n" +
-                "    for (var i = 0; i < app.documents.length; i++) {\n" +
-                "        if (app.documents[i].id === " + idStr + ") { target = app.documents[i]; break; }\n" +
-                "    }\n" +
-                "    if (!target) return '{\"success\":false,\"error\":\"原导出文档已不在 Photoshop 中\"}';\n" +
-                "    var curPath = '';\n" +
-                "    try { curPath = target.fullName ? target.fullName.fsName : ''; } catch (e) {}\n" +
-                "    var expectedPath = new File(\"" + escapedPath + "\").fsName;\n" +
-                "    if (curPath.toLowerCase() !== expectedPath.toLowerCase() && curPath.toLowerCase() !== \"" + escapedPath + "\".toLowerCase())\n" +
-                "        return '{\"success\":false,\"error\":\"原导出文档的保存路径已变化\"}';\n" +
-                "    target.close(SaveOptions.SAVECHANGES);\n" +
-                "    for (var j = 0; j < app.documents.length; j++) {\n" +
-                "        if (app.documents[j].id === " + idStr + ") return '{\"success\":false,\"error\":\"Photoshop 未确认关闭文档\"}';\n" +
-                "    }\n" +
-                "    return '{\"success\":true,\"count\":1}';\n" +
-                "})();";
-            var comResult = await _comBridge.ExecuteAsync(comScript, null, CancellationToken.None);
-            if (comResult.Success || comResult.Error?.Message is "原导出文档已不在 Photoshop 中" or "原导出文档的保存路径已变化")
+            var comScript = BuildComSaveAndCloseScript(documentId, documentPath);
+            var comResult = await _comBridge.ExecuteAsync(comScript, null, ct);
+            if (comResult.Success
+                || (comResult.Error?.Message is { } msg
+                    && (msg.StartsWith("原导出文档已不在 Photoshop 中", StringComparison.Ordinal)
+                        || msg.StartsWith("原导出文档的保存路径已变化", StringComparison.Ordinal))))
+            {
                 return comResult;
-            _logger.Warn("COM 保存并关闭原文档未完成，回退 UXP：" + comResult.Error?.Message);
+            }
+
+            var detailLogs = string.Join(" | ", comResult.Logs
+                .Where(log => log.Level is PsLogLevel.Error or PsLogLevel.Warn)
+                .Select(log => log.Message));
+            var detailSuffix = string.IsNullOrWhiteSpace(detailLogs) ? string.Empty : "；详情：" + detailLogs;
+            _logger.Warn("COM 保存并关闭原文档未完成，回退 UXP：" + comResult.Error?.Message + detailSuffix);
+        }
+        else if (isNetworkPath)
+        {
+            _logger.Debug("原文档位于网络共享目录，直接使用 UXP 执行保存并关闭：" + documentPath);
         }
 
+        ct.ThrowIfCancellationRequested();
         var directory = Path.Combine(Path.GetTempPath(), "PSexp", "tasks", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var script = ScriptParameterInjector.Inject(ScriptLibrary.GetScript("export/save_and_close"), new Dictionary<string, string>
@@ -226,10 +224,10 @@ public sealed class ExportService : IExportService
             ["DOCUMENT_ID"] = documentId.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["DOCUMENT_PATH"] = ScriptParameterInjector.EscapeJsString(documentPath)
         });
-        var dispatched = await _uxpBridge.ExecuteAsync(script, CancellationToken.None);
+        var dispatched = await _uxpBridge.ExecuteAsync(script, ct);
         if (!dispatched.Success)
             return PsBridgeResult.Failed(dispatched.Error ?? new IOException("保存并关闭脚本未启动"));
-        var result = await UxpTaskWatcher.WaitForCompletionAsync(Path.Combine(directory, "result.json"), exportPath: null);
+        var result = await UxpTaskWatcher.WaitForCompletionAsync(Path.Combine(directory, "result.json"), exportPath: null, ct: ct);
         if (result.Success)
         {
             // A successful terminal receipt already confirms completion. Keep the deletion
@@ -239,7 +237,76 @@ public sealed class ExportService : IExportService
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+        else
+        {
+            _logger.Warn($"保存并关闭 UXP 未完成，保留任务记录：{directory}；错误：{result.Error?.Message}");
+        }
         return result;
+    }
+
+    internal static string BuildComSaveAndCloseScript(int documentId, string documentPath)
+    {
+        var escapedPath = ScriptParameterInjector.EscapeJsString(documentPath);
+        var idStr = documentId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return
+            "__psx_result = (function() {\n" +
+            "    function jsonStr(s) {\n" +
+            "        s = String(s);\n" +
+            "        s = s.replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"')\n" +
+            "             .replace(/[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]/g, function(ch) {\n" +
+            "                 return '\\\\u' + ('0000' + ch.charCodeAt(0).toString(16)).slice(-4);\n" +
+            "             });\n" +
+            "        return '\"' + s + '\"';\n" +
+            "    }\n" +
+            "    function normPath(p) {\n" +
+            "        return String(p || '').replace(/\\//g, '\\\\').replace(/\\\\+$/, '').toLowerCase();\n" +
+            "    }\n" +
+            "    function findDoc() {\n" +
+            "        for (var i = 0; i < app.documents.length; i++) {\n" +
+            "            if (app.documents[i].id === " + idStr + ") return app.documents[i];\n" +
+            "        }\n" +
+            "        return null;\n" +
+            "    }\n" +
+            "    function isUserCancel(err) {\n" +
+            "        var text = String(err || '').toLowerCase();\n" +
+            "        return text.indexOf('cancel') >= 0 || text.indexOf('取消') >= 0 || text.indexOf('8007') >= 0;\n" +
+            "    }\n" +
+            "    var prevDialogs = app.displayDialogs;\n" +
+            "    try {\n" +
+            "        app.displayDialogs = DialogModes.NO;\n" +
+            "        var target = findDoc();\n" +
+            "        if (!target) return '{\"success\":false,\"error\":\"原导出文档已不在 Photoshop 中\"}';\n" +
+            "        var curPath = '';\n" +
+            "        try { curPath = target.fullName ? target.fullName.fsName : ''; } catch (e) {}\n" +
+            "        var expectedPath = new File(\"" + escapedPath + "\").fsName;\n" +
+            "        var normCur = normPath(curPath);\n" +
+            "        if (!normCur || (normCur !== normPath(expectedPath) && normCur !== normPath(\"" + escapedPath + "\")))\n" +
+            "            return '{\"success\":false,\"error\":' + jsonStr('原导出文档的保存路径已变化（当前：' + curPath + '）') + '}';\n" +
+            "        if (target.saved === true) {\n" +
+            "            target.close(SaveOptions.DONOTSAVECHANGES);\n" +
+            "        } else {\n" +
+            "            for (var attempt = 0; attempt < 2; attempt++) {\n" +
+            "                try {\n" +
+            "                    target.save();\n" +
+            "                    break;\n" +
+            "                } catch (saveErr) {\n" +
+            "                    if (attempt === 1 || isUserCancel(saveErr) || !findDoc()) throw saveErr;\n" +
+            "                    $.sleep(500);\n" +
+            "                }\n" +
+            "            }\n" +
+            "            target.close(target.saved === true ? SaveOptions.DONOTSAVECHANGES : SaveOptions.SAVECHANGES);\n" +
+            "        }\n" +
+            "        for (var wait = 0; wait < 15 && findDoc(); wait++) {\n" +
+            "            $.sleep(100);\n" +
+            "        }\n" +
+            "        if (findDoc()) return '{\"success\":false,\"error\":\"Photoshop 未确认关闭文档\"}';\n" +
+            "        return '{\"success\":true,\"count\":1}';\n" +
+            "    } catch (err) {\n" +
+            "        return '{\"success\":false,\"error\":' + jsonStr(String(err)) + '}';\n" +
+            "    } finally {\n" +
+            "        try { app.displayDialogs = prevDialogs; } catch (ignored) {}\n" +
+            "    }\n" +
+            "})();";
     }
 
     public static string ResolveSliceExportPath(ExportSettings settings)
@@ -251,6 +318,24 @@ public sealed class ExportService : IExportService
 
     private static bool IsUncPath(string? path)
         => !string.IsNullOrWhiteSpace(path) && (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal));
+
+    internal static bool IsNetworkPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        if (IsUncPath(path)) return true;
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            var root = Path.GetPathRoot(path);
+            if (!string.IsNullOrEmpty(root) && root.Length >= 2 && root[1] == ':')
+                return new DriveInfo(root).DriveType == DriveType.Network;
+        }
+        catch
+        {
+            // Ignore malformed path roots.
+        }
+        return false;
+    }
 
     private async Task<PsBridgeResult> ExportLayerBatchAsync(
         ExportSettings s, bool sliceMode, ExportProgressHandler? onProgress, CancellationToken ct)

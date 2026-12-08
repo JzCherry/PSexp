@@ -30,7 +30,8 @@ public partial class MainViewModel
     [RelayCommand] private void SetExportNoticeTarget(ExportNoticeTarget value) => ExportNoticeTarget = value;
 
     internal event Action<string, int?>? ExportStarted;
-    internal event Action<string, int>? ExportCompleted;
+    internal event Action<string, int>? ExportSavingAndClosing;
+    internal event Action<string, int, string?>? ExportCompleted;
     internal event Action<bool>? ExportEndedWithoutResult;
 
     [ObservableProperty] private bool _closeToTray = true;

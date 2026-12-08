@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
@@ -16,6 +17,9 @@ namespace PsExporter.Core.PsConnection;
 /// </summary>
 public sealed class WindowsComBridge : IPsBridge
 {
+    internal const int RpcEServerCallRetryLater = unchecked((int)0x8001010A);
+    internal const int RpcECallRejected = unchecked((int)0x80010001);
+    private static readonly int[] DefaultBusyRetryDelaysMs = [150, 300, 500, 800];
 
     public bool IsAvailable => RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
@@ -23,13 +27,60 @@ public sealed class WindowsComBridge : IPsBridge
     {
         if (!IsAvailable)
             throw new PlatformNotSupportedException("WindowsComBridge 仅支持 Windows");
-        return StaHelper.Run(() => ExecuteCore(script, logFilePath));
+        return StaHelper.Run(() => ExecuteCore(script, logFilePath, CancellationToken.None));
     }
 
     public Task<PsBridgeResult> ExecuteAsync(string script, string? logFilePath = null, CancellationToken ct = default)
-        => StaHelper.RunAsync(() => ExecuteCore(script, logFilePath), ct);
+        => StaHelper.RunAsync(() => ExecuteCore(script, logFilePath, ct), ct);
 
-    private static PsBridgeResult ExecuteCore(string script, string? logFilePath)
+    internal static bool IsTransientBusyComException(Exception ex)
+    {
+        if (ex is COMException com && IsTransientBusyHResult(com.HResult))
+            return true;
+        if (ex is TargetInvocationException { InnerException: COMException innerCom }
+            && IsTransientBusyHResult(innerCom.HResult))
+            return true;
+        return ex.InnerException is COMException nestedCom && IsTransientBusyHResult(nestedCom.HResult);
+    }
+
+    private static bool IsTransientBusyHResult(int hResult)
+        => hResult is RpcEServerCallRetryLater or RpcECallRejected;
+
+    internal static T InvokeWithBusyRetry<T>(
+        Func<T> call,
+        IReadOnlyList<int>? retryDelaysMs = null,
+        Action<int>? wait = null,
+        CancellationToken ct = default)
+    {
+        var delays = retryDelaysMs ?? DefaultBusyRetryDelaysMs;
+        for (var attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return call();
+            }
+            catch (Exception ex) when (attempt < delays.Count && IsTransientBusyComException(ex))
+            {
+                var delayMs = delays[attempt];
+                if (wait is not null)
+                {
+                    wait(delayMs);
+                }
+                else if (ct.CanBeCanceled)
+                {
+                    if (ct.WaitHandle.WaitOne(delayMs))
+                        ct.ThrowIfCancellationRequested();
+                }
+                else
+                {
+                    Thread.Sleep(delayMs);
+                }
+            }
+        }
+    }
+
+    private static PsBridgeResult ExecuteCore(string script, string? logFilePath, CancellationToken ct)
     {
         var wrapped = WrapScript(script, logFilePath);
         dynamic? ps = null;
@@ -45,7 +96,11 @@ public sealed class WindowsComBridge : IPsBridge
             try
             {
                 // DoJavaScript(JavaScript, Args, JsEngine) —— Engine: 1 = ExtendScript
-                returnValue = ps.DoJavaScript(wrapped, new object[] { }, 1);
+                returnValue = InvokeWithBusyRetry<object?>(() => ps.DoJavaScript(wrapped, new object[] { }, 1), ct: ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex) when (ex is not PsNotConnectedException)
             {
@@ -84,7 +139,7 @@ public sealed class WindowsComBridge : IPsBridge
                 ExportedCount = exportedCount
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new PsBridgeResult
             {

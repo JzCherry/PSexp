@@ -29,7 +29,22 @@ public partial class MainWindow
         notice.UpdateProgress(_animationViewModel?.ExportedCount ?? 0);
     }
 
-    private void OnExportCompleted(string directory, int count)
+    private void OnExportSavingAndClosing(string directory, int count)
+    {
+        var model = _animationViewModel;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (NoticeModel(model) is not { } attached || NoticeScreen() is not { } screen) return;
+            TryNotice("保存并关闭提示", notice =>
+            {
+                var parent = NoticeParentFolder(attached, directory);
+                notice.ShowSavingAndClosing(screen, count, directory,
+                    parent is not null, () => attached.TryOpenExportDirectory(parent ?? directory));
+            });
+        });
+    }
+
+    private void OnExportCompleted(string directory, int count, string? titleOverride)
     {
         var model = _animationViewModel;
         Dispatcher.UIThread.Post(() =>
@@ -39,7 +54,7 @@ public partial class MainWindow
             {
                 var parent = NoticeParentFolder(attached, directory);
                 notice.ShowSuccess(screen, TimeSpan.FromSeconds(attached.ExportNoticeDurationSeconds), count, directory,
-                    parent is not null, () => attached.TryOpenExportDirectory(parent ?? directory));
+                    parent is not null, () => attached.TryOpenExportDirectory(parent ?? directory), titleOverride);
             });
         });
     }
